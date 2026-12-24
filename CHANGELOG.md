@@ -10,11 +10,22 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ### Added
 
 - Emulator type `winuae6`: official WinUAE 6.1 or later, on Windows, Linux and macOS
+- `floppy` and `segments`: debug a program loaded from a bootable floppy by its own code (trackloader)
+- `floppy` without a `program`: debug a disk without its sources, from its boot block or from `entryPoint`
+- The disassembled files show the bytes of the instructions
 
 ### Fixed
 
 - The reason was not shown when the emulator stopped during the launch, such as a missing library
 - A breakpoint set twice on the same line was never removed from the emulator
+- Pause often showed the copper instead of the CPU, after a step of more than 800 ms
+- Pause had no effect during a step over a subroutine that does not return
+- Step over with the bundled emulators: it stopped in a subroutine located just after the call, or at the return of a recursive call
+- An exception during a step was shown as the end of the step
+- Without the sources, each step opened a new disassembled file: the same one is kept, with the code before the PC
+- Without the sources, the names of the stack frames had relative branch targets, and could be those of code loaded before at the same address
+- Breakpoints in the last lines of a disassembled file were refused
+- After a pause during a step out, the breakpoints were ignored
 - Conditional breakpoints stopped when the condition was false
 - Data breakpoints were matched with the PC: their conditions and their stop reason were ignored
 - Hovering or watching a symbol ending with c, d, h, m or p showed nothing

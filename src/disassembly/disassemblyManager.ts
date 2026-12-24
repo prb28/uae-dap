@@ -2,7 +2,7 @@ import { StackFrame, Source, Handles } from "@vscode/debugadapter";
 import { DebugProtocol } from "@vscode/debugprotocol";
 
 import { disassemble } from "./cpuDisassembler";
-import { GdbClient } from "../gdbClient";
+import { DEFAULT_FRAME_INDEX, GdbClient } from "../gdbClient";
 import { disassembleCopper } from "./copperDisassembler";
 import { formatAddress, formatHexadecimal, splitLines } from "../utils/strings";
 import VariableManager from "../variableManager";
@@ -13,6 +13,7 @@ import {
 } from "./disassembledFile";
 import SourceMap from "../sourceMap";
 import { basename } from "path";
+import { Mutex } from "async-mutex";
 import { Threads } from "../hardware";
 import { StackPosition } from "../stackManager";
 
@@ -24,8 +25,19 @@ export interface DisassembledLine {
 /** Size of the longest 68000 instruction */
 const MAX_CPU_INSTRUCTION_SIZE = 10;
 const COPPER_INSTRUCTION_SIZE = 4;
+/** Instructions of a listing shown for code outside of the program, and those before the PC */
+const LISTING_INSTRUCTIONS = 500;
+const LISTING_INSTRUCTIONS_BEFORE = 100;
+const MAX_LISTINGS = 20;
 /** Address of an instruction that could not be disassembled: VS Code ignores it */
 const INVALID_ADDRESS = "-1";
+
+/** Disassembled code outside of the program, kept while the execution stays in it */
+interface Listing {
+  file: DisassembledFile;
+  /** Index and bytes of the instructions, by address */
+  instructions: Map<number, { index: number; bytes: string }>;
+}
 
 function invalidInstructions(
   count: number
@@ -43,9 +55,35 @@ function padInstructions(
   return [...instructions, ...invalidInstructions(count - instructions.length)];
 }
 
+/**
+ * Text of instructions, one by line: address, bytes and instruction, in columns
+ */
+export function formatInstructions(
+  instructions: DebugProtocol.DisassembledInstruction[]
+): string {
+  const width = Math.max(
+    0,
+    ...instructions.map((i) => i.instructionBytes?.length ?? 0)
+  );
+  return instructions
+    .map(({ address, instructionBytes = "", instruction }) =>
+      width
+        ? `${address}: ${instructionBytes.padEnd(width)}  ${instruction}`
+        : `${address}: ${instruction}`
+    )
+    .join("\n");
+}
+
 export class DisassemblyManager {
   private sourceHandles = new Handles<DisassembledFile>();
-  protected lineCache = new Map<number, DisassembledLine>();
+  /** References of the files by name: a new one opens a new editor */
+  private sourceReferences = new Map<string, number>();
+  private listings: Listing[] = [];
+  private listingMutex = new Mutex();
+  protected lineCache = new Map<
+    number,
+    DisassembledLine & { memory: string }
+  >();
 
   public constructor(
     private gdb: GdbClient,
@@ -337,29 +375,29 @@ export class DisassemblyManager {
       instructionCount: 100,
       ...dAsmFile,
     });
-    return instructions.map((v) => `${v.address}: ${v.instruction}`).join("\n");
+    return formatInstructions(instructions);
   }
 
   public async disassembleLine(
     pc: number,
     threadId: number
   ): Promise<DisassembledLine> {
-    const cached = this.lineCache.get(pc);
-    if (cached) {
-      return cached;
-    }
-
     let text = formatAddress(pc) + ": ";
     const isCopper = threadId === Threads.COPPER;
     try {
       const memory = await this.gdb.readMemory(pc, 10);
+      // Other code can have been loaded there
+      const cached = this.lineCache.get(pc);
+      if (cached?.memory === memory && cached.isCopper === isCopper) {
+        return cached;
+      }
       if (isCopper) {
         // Copper thread
         const lines = disassembleCopper(memory);
         text += lines[0].toString().split("    ")[0];
       } else {
         // CPU thread
-        const { code } = await disassemble(memory);
+        const { code } = await disassemble(memory, pc);
         const lines = splitLines(code);
         let selectedLine = lines.find((l) => l.trim().length) ?? lines[0];
         const elms = selectedLine.split("  ");
@@ -368,7 +406,7 @@ export class DisassemblyManager {
         }
         text += selectedLine.trim().replace(/\s\s+/g, " ");
       }
-      this.lineCache.set(pc, { text, isCopper });
+      this.lineCache.set(pc, { text, isCopper, memory });
     } catch (err) {
       console.error("Error ignored: " + (err as Error).message);
     }
@@ -381,7 +419,22 @@ export class DisassemblyManager {
     return cached?.isCopper === true;
   }
 
-  public async getStackFrame(
+  /**
+   * Stack frame showing the disassembled code
+   *
+   * VS Code asks twice for the stack at each stop, at the same time: one after the other, for both
+   * to have the same listing.
+   */
+  public getStackFrame(
+    stackPosition: StackPosition,
+    threadId: number
+  ): Promise<StackFrame> {
+    return this.listingMutex.runExclusive(() =>
+      this.createStackFrame(stackPosition, threadId)
+    );
+  }
+
+  private async createStackFrame(
     stackPosition: StackPosition,
     threadId: number
   ): Promise<StackFrame> {
@@ -391,7 +444,7 @@ export class DisassemblyManager {
     const dAsmFile: DisassembledFile = {
       copper: isCopper,
       stackFrameIndex: stackPosition.index,
-      instructionCount: 500,
+      instructionCount: LISTING_INSTRUCTIONS,
     };
 
     let label = text.replace(/\s+/g, " ");
@@ -440,6 +493,16 @@ export class DisassemblyManager {
           label = "cop2";
         }
         dAsmFile.instructionCount = line + 499;
+      } else {
+        const listing =
+          (await this.findListing(address)) ??
+          (stackPosition.index === DEFAULT_FRAME_INDEX
+            ? await this.createListing(address, stackPosition.index)
+            : undefined);
+        if (listing) {
+          Object.assign(dAsmFile, listing.file);
+          line = (listing.instructions.get(address)?.index ?? 0) + 1;
+        }
       }
     }
 
@@ -447,10 +510,78 @@ export class DisassemblyManager {
     sf.instructionPointerReference = formatHexadecimal(address);
     const filename = disassembledFileToPath(dAsmFile);
     sf.source = new Source(filename, filename);
-    sf.source.sourceReference = this.sourceHandles.create(dAsmFile);
+    let reference = this.sourceReferences.get(filename);
+    if (reference === undefined) {
+      reference = this.sourceHandles.create(dAsmFile);
+      this.sourceReferences.set(filename, reference);
+    }
+    sf.source.sourceReference = reference;
     sf.line = line;
 
     return sf;
+  }
+
+  /**
+   * The last listing with an instruction at address, if this code did not change
+   */
+  private async findListing(address: number): Promise<Listing | undefined> {
+    for (const listing of [...this.listings]) {
+      const instruction = listing.instructions.get(address);
+      if (!instruction) {
+        continue;
+      }
+      const { bytes } = instruction;
+      const memory = await this.gdb.readMemory(address, bytes.length / 2);
+      if (memory.toLowerCase() === bytes.toLowerCase()) {
+        return listing;
+      }
+      // Other code was loaded: its text must be asked again
+      this.listings = this.listings.filter((l) => l !== listing);
+      this.sourceReferences.delete(disassembledFileToPath(listing.file));
+    }
+  }
+
+  /**
+   * Disassemble the code around address
+   */
+  private async createListing(
+    address: number,
+    stackFrameIndex: number
+  ): Promise<Listing | undefined> {
+    const before = (
+      await this.disassembleCpuBefore(address, LISTING_INSTRUCTIONS_BEFORE)
+    ).find((i) => i.address !== INVALID_ADDRESS);
+    // The listing is identified by its start: the instructions must be the same from there
+    for (const start of [before && parseInt(before.address), address]) {
+      if (start === undefined) {
+        continue;
+      }
+      const instructions: Listing["instructions"] = new Map();
+      const disassembled = await this.disassembleCpuFrom(
+        start,
+        LISTING_INSTRUCTIONS
+      );
+      disassembled.forEach((instruction, index) => {
+        if (instruction.address !== INVALID_ADDRESS) {
+          instructions.set(parseInt(instruction.address), {
+            index,
+            bytes: (instruction.instructionBytes ?? "").replace(/ /g, ""),
+          });
+        }
+      });
+      if (instructions.has(address)) {
+        const file: DisassembledFile = {
+          copper: false,
+          stackFrameIndex,
+          memoryReference: "$" + start.toString(16),
+          instructionCount: LISTING_INSTRUCTIONS,
+        };
+        const listing = { file, instructions };
+        this.sourceReferences.delete(disassembledFileToPath(file));
+        this.listings = [listing, ...this.listings].slice(0, MAX_LISTINGS);
+        return listing;
+      }
+    }
   }
 
   public getSourceByReference(ref: number): DisassembledFile | undefined {
@@ -515,21 +646,21 @@ export class DisassemblyManager {
       } else {
         // Path from outside segments
         if (dAsmFile.memoryReference && dAsmFile.instructionCount) {
-          const address = await this.evaluateAddress(
-            dAsmFile.memoryReference,
-            dAsmFile.copper
-          );
-          instructions = await this.disassembleAddress(
-            address,
-            dAsmFile.instructionCount,
-            dAsmFile.copper
-          );
+          instructions = await this.disassemble({
+            ...dAsmFile,
+            memoryReference: dAsmFile.memoryReference,
+            instructionCount: dAsmFile.instructionCount,
+          });
         }
       }
       if (instructions) {
         const searchedLN = lineNumber - 1;
         if (searchedLN < instructions.length) {
-          return parseInt(instructions[searchedLN].address, 16);
+          const { address } = instructions[searchedLN];
+          if (address === INVALID_ADDRESS) {
+            throw new Error(`Searched line ${lineNumber} has no instruction`);
+          }
+          return parseInt(address, 16);
         } else {
           throw new Error(
             `Searched line ${searchedLN} greater than file "${filePath}" length: ${instructions.length}`

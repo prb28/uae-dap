@@ -1,6 +1,7 @@
 import {
   logger,
   CapabilitiesEvent,
+  ContinuedEvent,
   InitializedEvent,
   TerminatedEvent,
   OutputEvent,
@@ -11,7 +12,8 @@ import {
 import { LogLevel } from "@vscode/debugadapter/lib/logger";
 import { DebugProtocol } from "@vscode/debugprotocol";
 import { Mutex } from "async-mutex";
-import { basename, dirname } from "path";
+import { existsSync } from "fs";
+import { basename, dirname, resolve } from "path";
 
 import {
   GdbClient,
@@ -43,6 +45,7 @@ import { parseVlinkMappingsFile } from "./vlinkMappingsParser";
 import SourceMap from "./sourceMap";
 import { DisassemblyManager } from "./disassembly";
 import { Threads } from "./hardware";
+import { BootBlockFinder } from "./bootBlockFinder";
 import StackManager from "./stackManager";
 import { WinUae6Client } from "./winuae6Client";
 import { helpSummary, commandHelp } from "./help";
@@ -57,6 +60,11 @@ interface CustomArguments {
   mappings?: string;
   /** Remote path of target Amiga binary (default: SYS:{basename of program}) */
   remoteProgram?: string;
+  /**
+   * Addresses of the hunks of the program, when it is not loaded by AmigaDOS (trackloader).
+   * Numbers, or strings such as "0x40000" or "$40000". The first one is the entry point.
+   */
+  segments?: (number | string)[];
   /** Automatically stop target after launch (default: false) */
   stopOnEntry?: boolean;
   /** Enable verbose logging (default: false) */
@@ -82,6 +90,13 @@ export interface LaunchRequestArguments
   emulatorBin?: string;
   /** Additional CLI args to pass to emulator program. Remote debugger args are added automatically */
   emulatorArgs?: string[];
+  /** Local path of a disk image to boot from. Without a program, its code is disassembled. */
+  floppy?: string;
+  /**
+   * Address of the first instruction of a program started from a floppy: number, or string such as "0x40000".
+   * Default: the first of the segments, or the start of the boot block without a program
+   */
+  entryPoint?: number | string;
 }
 
 export interface AttachRequestArguments
@@ -103,10 +118,16 @@ export interface DisassembledFileContentsRequest {
 /**
  * Default values for custom launch/attach args
  */
+/** Duration of a step from which the client is told that the program is running, in ms */
+const LONG_STEP = 300;
+
 const defaultArgs = {
   program: undefined,
   mappings: undefined,
   remoteProgram: undefined,
+  segments: undefined as (number | string)[] | undefined,
+  floppy: undefined as string | undefined,
+  entryPoint: undefined as number | string | undefined,
   stopOnEntry: false,
   trace: false,
   exceptionMask: 0b111100,
@@ -139,6 +160,37 @@ export function getMountDir(program: string, remoteProgram: string): string {
     : dirname(local);
 }
 
+/**
+ * Addresses of the segments given in the launch configuration
+ */
+export function parseSegments(segments: (number | string)[]): number[] {
+  if (!Array.isArray(segments) || !segments.length) {
+    throw new Error("segments must have the address of each hunk");
+  }
+  return segments.map((value) => parseCodeAddress(value, "segment address"));
+}
+
+/**
+ * Address of code given in the launch configuration
+ */
+function parseCodeAddress(value: number | string, name: string): number {
+  const match =
+    typeof value === "string" && value.match(/^(?:0x|\$)([\da-f]+)$/i);
+  const address = match ? parseInt(match[1], 16) : value;
+  if (
+    typeof address !== "number" ||
+    !Number.isInteger(address) ||
+    address < 0 ||
+    address > 0xffffffff ||
+    address % 2
+  ) {
+    throw new Error(
+      `Invalid ${name} '${value}': use an even address such as "0x40000"`
+    );
+  }
+  return address;
+}
+
 export class UAEDebugSession extends LoggingDebugSession {
   protected gdb: GdbClient;
   protected emulator?: Emulator;
@@ -146,6 +198,20 @@ export class UAEDebugSession extends LoggingDebugSession {
   protected trace = false;
   protected stopOnEntry = false;
   protected exceptionMask = defaultArgs.exceptionMask;
+  /** Entry point of a program loaded at a fixed address, until it is reached */
+  private entryAddress?: number;
+  /** Is a step running? */
+  private stepping = false;
+  /** Thread of the pause asked during a step */
+  private pausedThread?: number;
+  /** Tells the client that all the threads are running, when a step is long */
+  private runningTimer?: NodeJS.Timeout;
+  /** Search of the boot block, until its code is reached */
+  private bootBlockFinder?: BootBlockFinder;
+  /** Stop when the entry point is reached? */
+  private stopAtEntryAddress = false;
+  /** Are the exceptions of exceptionMask caught? */
+  private catchExceptions = true;
 
   protected breakpoints?: BreakpointManager;
   protected variables?: VariableManager;
@@ -273,10 +339,44 @@ export class UAEDebugSession extends LoggingDebugSession {
 
       logger.log("[LAUNCH] " + JSON.stringify(args, null, 2));
 
+      const segments = args.segments && parseSegments(args.segments);
+      if (segments && !startEmulator) {
+        throw new Error("segments is only supported by the launch request");
+      }
+      if (segments && (args.mappings || !args.program)) {
+        throw new Error(
+          "segments needs a program (hunk executable with its symbols), not mappings"
+        );
+      }
+      if (args.floppy) {
+        if (debug && !segments && (args.program || args.mappings)) {
+          throw new Error(
+            "segments is needed to debug the program of a floppy: the address of each of its hunks"
+          );
+        }
+        if (debug && !startEmulator) {
+          throw new Error("floppy is only supported by the launch request");
+        }
+        if (!existsSync(args.floppy)) {
+          throw new Error(`Floppy image not found: '${args.floppy}'`);
+        }
+      }
+
+      // The program is not started by AmigaDOS: the emulator waits for the debugger at the reset
+      const fromReset = segments !== undefined || args.floppy !== undefined;
+      if (args.entryPoint !== undefined && !fromReset) {
+        throw new Error("entryPoint needs a floppy");
+      }
+      const entryPoint =
+        args.entryPoint === undefined
+          ? segments?.[0]
+          : parseCodeAddress(args.entryPoint, "entryPoint");
+
       if (args.emulatorType === "winuae6") {
         this.gdb = this.initClient(new WinUae6Client());
       }
-      if (!this.gdb.supportsRestart) {
+      // "monitor reset" restores the state saved when AmigaDOS starts the program
+      if (!this.gdb.supportsRestart || fromReset) {
         // The client then restarts by launching a new session
         this.sendEvent(
           new CapabilitiesEvent({ supportsRestartRequest: false })
@@ -284,7 +384,7 @@ export class UAEDebugSession extends LoggingDebugSession {
       }
 
       // Set default remoteProgram from program
-      if (args.program && !args.remoteProgram) {
+      if (args.program && !args.remoteProgram && !fromReset) {
         args.remoteProgram = "SYS:" + basename(args.program);
       }
 
@@ -294,14 +394,14 @@ export class UAEDebugSession extends LoggingDebugSession {
         this.emulator = Emulator.getInstance(args.emulatorType as EmulatorType);
         serverPort = args.serverPort ?? (await this.emulator.defaultPort());
         // Either program or mappings is required when debugging
-        if (debug && !args.program && !args.mappings) {
+        if (debug && !args.program && !args.mappings && !args.floppy) {
           throw new Error(
             "Missing program or mapping argument in launch request"
           );
         }
         // Determine HDD mount from program and remoteProgram
         let mountDir = undefined;
-        if (args.program && args.remoteProgram) {
+        if (args.program && args.remoteProgram && !fromReset) {
           // By default mount the dir containing the remote program as hard drive 0 (SYS:)
           mountDir = getMountDir(args.program, args.remoteProgram);
         }
@@ -311,6 +411,7 @@ export class UAEDebugSession extends LoggingDebugSession {
           prefix: args.emulatorPrefix,
           args: args.emulatorArgs,
           mountDir,
+          floppy: args.floppy && resolve(args.floppy),
           onExit: (reason) => {
             if (launching) {
               rejectLaunch(
@@ -326,7 +427,7 @@ export class UAEDebugSession extends LoggingDebugSession {
           await this.emulator.debug({
             ...runOpts,
             serverPort,
-            remoteProgram: args.remoteProgram as string,
+            remoteProgram: fromReset ? undefined : args.remoteProgram,
           });
         } else {
           await this.emulator.run(runOpts);
@@ -345,12 +446,18 @@ export class UAEDebugSession extends LoggingDebugSession {
 
       // Connect to the remote debugger
       await Promise.race([
-        this.gdb.start(args.serverName, serverPort, args.remoteProgram ?? ""),
+        this.gdb.start(
+          args.serverName,
+          serverPort,
+          fromReset ? "" : args.remoteProgram ?? ""
+        ),
         emulatorStopped,
       ]);
       launching = false;
 
-      await this.gdb.setExceptionBreakpoint(args.exceptionMask);
+      if (!fromReset) {
+        await this.gdb.setExceptionBreakpoint(args.exceptionMask);
+      }
       for (const { id } of this.getThreads()) {
         this.sendEvent(new ThreadEvent("started", id));
       }
@@ -364,7 +471,14 @@ export class UAEDebugSession extends LoggingDebugSession {
       }
 
       // Get info to Initialize source map
-      const offsets = await this.gdb.getOffsets();
+      // The emulators do not reply to getOffsets before the start of Exec
+      if (segments && segments.length !== hunks.length) {
+        throw new Error(
+          `The program has ${hunks.length} hunk(s) but segments has ${segments.length} address(es)`
+        );
+      }
+      const offsets =
+        segments ?? (fromReset ? [] : await this.gdb.getOffsets());
       const sourceMap = new SourceMap(hunks, offsets);
 
       // Initialize managers:
@@ -387,7 +501,21 @@ export class UAEDebugSession extends LoggingDebugSession {
       );
       this.stack = new StackManager(this.gdb, sourceMap, this.disassembly);
 
-      if (args.stopOnEntry) {
+      if (fromReset) {
+        // The program is not loaded yet: run until its entry point.
+        // The exceptions are caught from there: the ROM causes some to detect the CPU.
+        this.stopOnEntry = false;
+        this.stopAtEntryAddress = args.stopOnEntry;
+        if (entryPoint !== undefined) {
+          logger.log("[LAUNCH] Entry point at " + formatAddress(entryPoint));
+          this.entryAddress = entryPoint;
+          await this.gdb.setBreakpoint(entryPoint);
+        } else {
+          logger.log("[LAUNCH] Searching the boot block");
+          this.bootBlockFinder = new BootBlockFinder(this.gdb);
+          await this.bootBlockFinder.start();
+        }
+      } else if (args.stopOnEntry) {
         logger.log("[LAUNCH] Stopping on entry");
         await this.gdb.stopOnEntry(Threads.CPU);
         this.sendStoppedEvent(Threads.CPU, "entry");
@@ -526,10 +654,12 @@ export class UAEDebugSession extends LoggingDebugSession {
     this.handleAsyncRequest(response, async () => {
       if (this.exceptionMask) {
         // There is only one filter - "all exceptions" so just use it to toggle on/off
-        if (args.filters.length > 0) {
-          await this.gdb.setExceptionBreakpoint(this.exceptionMask);
-        } else {
-          await this.gdb.setExceptionBreakpoint(0);
+        this.catchExceptions = args.filters.length > 0;
+        // When the program is not started, it is done at its entry point
+        if (this.entryAddress === undefined && !this.bootBlockFinder) {
+          await this.gdb.setExceptionBreakpoint(
+            this.catchExceptions ? this.exceptionMask : 0
+          );
         }
       }
       response.success = true;
@@ -606,7 +736,15 @@ export class UAEDebugSession extends LoggingDebugSession {
     { threadId }: DebugProtocol.PauseArguments
   ) {
     this.sendResponse(response);
+    if (this.stepping) {
+      // The interrupted step sends the event
+      this.pausedThread = threadId;
+      await this.gdb.pause(Threads.CPU);
+      return;
+    }
     await this.gdb.pause(Threads.CPU);
+    // Of a step out that did not end
+    await this.breakpoints?.clearTemporaryBreakpoints();
     this.sendStoppedEvent(threadId, "pause");
   }
 
@@ -622,8 +760,7 @@ export class UAEDebugSession extends LoggingDebugSession {
   ): Promise<void> {
     this.sendResponse(response);
     const [frame] = await this.stackManager().getPositions(threadId);
-    await this.gdb.stepOver(threadId, frame.pc);
-    await this.sendStepStopped(threadId);
+    await this.step(threadId, () => this.gdb.stepOver(threadId, frame.pc));
   }
 
   protected async stepInRequest(
@@ -633,11 +770,12 @@ export class UAEDebugSession extends LoggingDebugSession {
     this.sendResponse(response);
     if (threadId === Threads.COPPER) {
       const [frame] = await this.stackManager().getPositions(threadId);
-      await this.gdb.stepToRange(threadId, frame.pc, frame.pc);
+      await this.step(threadId, () =>
+        this.gdb.stepToRange(threadId, frame.pc, frame.pc)
+      );
     } else {
-      await this.gdb.stepIn(threadId);
+      await this.step(threadId, () => this.gdb.stepIn(threadId));
     }
-    await this.sendStepStopped(threadId);
   }
 
   protected async stepOutRequest(
@@ -652,23 +790,47 @@ export class UAEDebugSession extends LoggingDebugSession {
       await this.breakpointManager().addTemporaryBreakpoints(
         this.gdb.getStepOutAddresses(pc)
       );
+      this.notifyLongStep(threadId);
       await this.gdb.continueExecution(threadId);
     } else {
       // Step over instead
       const { pc } = positions[0];
-      await this.gdb.stepOver(threadId, pc);
-      await this.sendStepStopped(threadId);
+      await this.step(threadId, () => this.gdb.stepOver(threadId, pc));
     }
   }
 
   /**
-   * Send the event at the end of a step, which can be interrupted by an exception
+   * VS Code considers that a step only resumes its thread. After 800 ms, it gives the focus to
+   * another one that is still stopped for it, the copper, and then the pause is asked for this one.
    */
-  protected async sendStepStopped(threadId: number) {
-    this.sendStoppedEvent(
-      threadId,
-      this.gdb.isStoppedByException() ? "exception" : "step"
+  private notifyLongStep(threadId: number) {
+    clearTimeout(this.runningTimer);
+    this.runningTimer = setTimeout(
+      () => this.sendEvent(new ContinuedEvent(threadId, true)),
+      LONG_STEP
     );
+  }
+
+  /**
+   * Do a step and send the event at its end. It can be interrupted by an exception or a pause.
+   */
+  protected async step(threadId: number, run: () => Promise<void>) {
+    this.stepping = true;
+    this.pausedThread = undefined;
+    this.notifyLongStep(threadId);
+    try {
+      await run();
+    } finally {
+      this.stepping = false;
+    }
+    if (this.pausedThread !== undefined) {
+      threadId = this.pausedThread;
+    }
+    let reason = this.pausedThread !== undefined ? "pause" : "step";
+    if (this.gdb.isStoppedByException()) {
+      reason = "exception";
+    }
+    this.sendStoppedEvent(threadId, reason);
   }
 
   // Variables:
@@ -890,6 +1052,7 @@ export class UAEDebugSession extends LoggingDebugSession {
     reason: string,
     preserveFocusHint?: boolean
   ) {
+    clearTimeout(this.runningTimer);
     this.sendEvent(<DebugProtocol.StoppedEvent>{
       event: "stopped",
       body: {
@@ -938,6 +1101,45 @@ export class UAEDebugSession extends LoggingDebugSession {
     );
 
     const manager = this.breakpointManager();
+
+    // Check the search of the boot block:
+    let isEntry = pc === this.entryAddress;
+    if (this.bootBlockFinder && threadId === Threads.CPU) {
+      const stop = await this.bootBlockFinder.handleStop(pc, e);
+      if (stop === "internal") {
+        await this.gdb.continueExecution(Threads.CPU);
+        return;
+      }
+      if (stop === "entry") {
+        this.bootBlockFinder = undefined;
+        isEntry = true;
+      }
+    }
+
+    // Check the entry point of a program started without AmigaDOS:
+    if (threadId === Threads.CPU && isEntry) {
+      const hasEntryBreakpoint = this.entryAddress !== undefined;
+      this.entryAddress = undefined;
+      await this.gdb.setExceptionBreakpoint(
+        this.catchExceptions ? this.exceptionMask : 0
+      );
+      // The emulator has a single breakpoint for an address: keep the one of the user
+      const hasBreakpoint =
+        manager.sourceBreakpointAtAddress(pc) !== undefined ||
+        manager.instructionBreakpointAtAddress(pc);
+      if (!hasBreakpoint && hasEntryBreakpoint) {
+        await this.gdb.removeBreakpoint(pc);
+      }
+      if (this.stopAtEntryAddress) {
+        await manager.clearTemporaryBreakpoints();
+        this.sendStoppedEvent(Threads.CPU, "entry");
+        return;
+      }
+      if (!hasBreakpoint && !manager.temporaryBreakpointAtAddress(pc)) {
+        await this.gdb.continueExecution(Threads.CPU);
+        return;
+      }
+    }
 
     // Check temporary breakpoints:
     // Are we waiting for a temporary breakpoint?

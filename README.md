@@ -82,6 +82,41 @@ dap.configurations.asm68k = {
 }
 ```
 
+### Programs started from a floppy (trackloader)
+
+A program that its own boot block loads at a fixed address, without AmigaDOS, can be debugged:
+
+```json
+{
+  "program": "/project/build/game",
+  "floppy": "/project/build/disk.adf",
+  "segments": ["0x40000", "0x48000"],
+  "stopOnEntry": true
+}
+```
+
+- `program` is not run: it is a hunk executable with the symbols and the lines of the code written on the disk. Link it from the
+  same objects as the raw binary, for example with vlink `-bamigahunk -o game` and `-brawbin1 -Ttext 0x40000 -M -o game.bin`
+  (which needs sections named `.text`, `.data` and `.bss`).
+- `segments` has the address of each hunk of `program`, in the same order: they are in the section mapping printed by `-M`.
+- The breakpoints are set before the boot. `stopOnEntry` stops at the first address of `segments`.
+- The exceptions are only caught once the entry point is reached: the ROM causes some to detect the CPU.
+- Restarting starts a new session.
+
+Without the sources, only give the disk: its code is disassembled, and the program can be paused at any time.
+
+```json
+{
+  "floppy": "/project/game.adf",
+  "stopOnEntry": true
+}
+```
+
+`stopOnEntry` stops at the first instruction of the boot block, wherever the Kickstart loads it. To stop later, for example when
+the game is loaded, set `"entryPoint": "0x40000"`.
+
+Many games cause an exception on purpose to detect the CPU: `"exceptionMask": 0` does not stop there.
+
 ### Configuration options:
 
 | Option          | Type                                | Description                                                                                   | Default                                              |
@@ -97,6 +132,9 @@ dap.configurations.asm68k = {
 | `emulatorType`  | `"fs-uae" \| "winuae" \| "winuae6"` | Emulator program type                                                                         | `"winuae"` on windows, `"fs-uae"` on other platforms |
 | `emulatorBin`   | `string`                            | Path of emulator executable                                                                   | bundled version, required for `"winuae6"`            |
 | `emulatorArgs`  | `string[]`                          | Additional CLI args to pass to emulator program. Remote debugger args are added automatically | `[]`                                                 |
+| `floppy`        | `string`                            | Local path of a disk image to boot from. Without `program`, it is disassembled                | -                                                    |
+| `segments`      | `(string \| number)[]`              | Addresses of the hunks of a program that is not loaded by AmigaDOS                            | -                                                    |
+| `entryPoint`    | `string \| number`                  | Address of the first instruction of the program of the floppy                                 | the first of `segments`, or the boot block           |
 
 ## Development
 

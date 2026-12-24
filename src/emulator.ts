@@ -14,13 +14,16 @@ export interface RunOptions {
   args: string[];
   /** Directory to mount as hard drive 0 (SYS) */
   mountDir?: string;
+  /** Disk image to insert in the first floppy drive */
+  floppy?: string;
   /** Callback executed on process exit, with its exit status and its last error messages */
   onExit?: (reason: string) => void;
 }
 
 export interface DebugOptions extends RunOptions {
   serverPort: number;
-  remoteProgram: string;
+  /** Program to wait for. When it is not set, the emulator waits for the debugger at the reset of the Amiga. */
+  remoteProgram?: string;
 }
 
 export type EmulatorType = "fs-uae" | "winuae" | "winuae6";
@@ -280,6 +283,12 @@ export class FsUAE extends Emulator {
     ) {
       args.push("--hard_drive_0=" + opts.mountDir);
     }
+    if (
+      opts.floppy &&
+      !opts.args.some((v) => v.startsWith("--floppy_drive_0="))
+    ) {
+      args.push("--floppy_drive_0=" + opts.floppy);
+    }
     return args;
   }
 
@@ -291,7 +300,10 @@ export class FsUAE extends Emulator {
     if (!opts.args.some((v) => v.startsWith("--remote_debugger_port"))) {
       args.push("--remote_debugger_port=" + opts.serverPort);
     }
-    if (!opts.args.some((v) => v.startsWith("--remote_debugger_trigger"))) {
+    if (
+      opts.remoteProgram !== undefined &&
+      !opts.args.some((v) => v.startsWith("--remote_debugger_trigger"))
+    ) {
       args.push("--remote_debugger_trigger=" + opts.remoteProgram);
     }
     return args;
@@ -323,6 +335,9 @@ export class WinUAE extends Emulator {
     ) {
       args.push("-s", "filesystem=rw,dh0:" + opts.mountDir);
     }
+    if (opts.floppy && !opts.args.some((v) => v.startsWith("floppy0="))) {
+      args.push("-s", "floppy0=" + opts.floppy);
+    }
     return args;
   }
 
@@ -332,7 +347,8 @@ export class WinUAE extends Emulator {
       args.push("-s", "debugging_features=gdbserver");
     }
     if (!opts.args.some((v) => v.startsWith("debugging_trigger"))) {
-      args.push("-s", "debugging_trigger=" + opts.remoteProgram);
+      // It has a default value: it must be cleared to wait at the reset
+      args.push("-s", "debugging_trigger=" + (opts.remoteProgram ?? ""));
     }
     return args;
   }
@@ -410,6 +426,9 @@ export class WinUAE6 extends Emulator {
       !opts.args.some((v) => v.startsWith("filesystem") || v.match(/\.adf/i))
     ) {
       args.push("-s", "filesystem=rw,dh0:" + opts.mountDir);
+    }
+    if (opts.floppy && !opts.args.some((v) => v.startsWith("floppy0="))) {
+      args.push("-s", "floppy0=" + opts.floppy);
     }
     return args;
   }

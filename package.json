@@ -72,6 +72,27 @@
                 "type": "string",
                 "description": "Remote path of target Amiga binary (default: SYS:{basename of program})"
               },
+              "entryPoint": {
+                "type": [
+                  "string",
+                  "number"
+                ],
+                "description": "Address of the first instruction of the program of the floppy, such as \"0x40000\": stopOnEntry stops there, and the exceptions are caught from there. Default: the first of the segments, or the start of the boot block without a program"
+              },
+              "floppy": {
+                "type": "string",
+                "description": "Local path of a bootable disk image, inserted in the first drive: the Amiga boots from it and no directory is mounted. To debug its program with its sources, set program and segments. Without a program, its code is disassembled."
+              },
+              "segments": {
+                "type": "array",
+                "items": {
+                  "type": [
+                    "string",
+                    "number"
+                  ]
+                },
+                "description": "Addresses of the hunks of the program, one for each, when it is loaded by its own code instead of AmigaDOS (trackloader): \"0x40000\", \"$40000\" or a number. The first one is the entry point."
+              },
               "stopOnEntry": {
                 "type": "boolean",
                 "description": "Automatically stop target after launch",

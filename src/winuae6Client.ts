@@ -9,6 +9,7 @@ import {
   HaltEvent,
   HaltSignal,
 } from "./gdbClient";
+import { callSize } from "./utils/m68k";
 import { Threads } from "./hardware";
 import { REGISTER_A0_INDEX, REGISTER_PC_INDEX } from "./registers";
 
@@ -127,7 +128,7 @@ export class WinUae6Client extends GdbClient {
   }
 
   /**
-   * Connect, and run until the entry point of the program.
+   * Connect, and run until the entry point of the program, or stop at once without remoteProgram.
    * A reset during the boot closes the connection: in that case start again.
    */
   public async start(
@@ -142,7 +143,7 @@ export class WinUae6Client extends GdbClient {
         await this.connect(host, port);
         // The server stops the CPU when a client connects
         await this.runUntilStop("?");
-        if (!(await this.selectRunningProcess(name))) {
+        if (name && !(await this.selectRunningProcess(name))) {
           await this.monitor("process-break name " + name);
           logger.log(`[GDB] Waiting for program ${name}`);
           let halt: HaltEvent;
@@ -703,29 +704,6 @@ export class WinUae6Client extends GdbClient {
         })
     );
   }
-}
-
-/**
- * Size of a call instruction from its first word, undefined for the other instructions
- */
-export function callSize(opcode: number): number | undefined {
-  // BSR
-  if (opcode >> 8 === 0x61) {
-    const displacement = opcode & 0xff;
-    if (displacement === 0) return 4;
-    if (displacement === 0xff) return 6;
-    return displacement & 1 ? undefined : 2;
-  }
-  // JSR
-  if (opcode >> 6 === 0x4e80 >> 6) {
-    const mode = (opcode >> 3) & 7;
-    const register = opcode & 7;
-    if (mode === 2) return 2; // (An)
-    if (mode === 5 || mode === 6) return 4; // d16(An), d8(An,Xn)
-    if (mode === 7 && register === 1) return 6; // xxx.L
-    if (mode === 7 && register <= 3) return 4; // xxx.W, d16(PC), d8(PC,Xn)
-  }
-  return undefined;
 }
 
 function baseName(amigaPath: string): string {

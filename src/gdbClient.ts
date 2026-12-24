@@ -3,6 +3,9 @@ import { EventEmitter } from "events";
 import { logger } from "@vscode/debugadapter";
 import { Mutex } from "async-mutex";
 import promiseRetry from "promise-retry";
+import { Threads } from "./hardware";
+import { REGISTER_A0_INDEX, REGISTER_PC_INDEX } from "./registers";
+import { callSize } from "./utils/m68k";
 import { hexStringToASCII } from "./utils/strings";
 
 export interface HaltEvent {
@@ -45,6 +48,8 @@ type Events = {
 
 export const DEFAULT_FRAME_INDEX = -1;
 const TIMEOUT = 60000;
+/** Time given to the emulator to read a command that has no reply, in ms */
+const NO_REPLY_DELAY = 100;
 
 const signalLabels: Record<HaltSignal, string> = {
   [HaltSignal.INT]: "Interrupt",
@@ -74,6 +79,17 @@ export class GdbClient {
   private frameMutex = new Mutex();
   private eventEmitter: EventEmitter;
   private responseCallback?: (message: string) => void;
+  /** Called at the end of the current step */
+  private stepWaiter?: () => void;
+  private pausing = false;
+  /** Called when the program stops, after a command that has no reply */
+  private commandRead?: () => void;
+  /** Is the current step a continue until a breakpoint? */
+  private stepContinues = false;
+  /** Was the last step interrupted by an exception? */
+  private stepException = false;
+  /** Addresses of the breakpoints: the emulator has a single one for an address */
+  private codeBreakpoints = new Set<number>();
   protected haltStatus: HaltEvent | undefined;
   /** Received data not yet forming a complete packet */
   protected received = "";
@@ -148,6 +164,9 @@ export class GdbClient {
       message += `,${hex(size)}`;
     }
     await this.request(message);
+    if (type === BreakpointCode.SOFTWARE) {
+      this.codeBreakpoints.add(address);
+    }
   }
 
   public async setExceptionBreakpoint(exceptionMask: number): Promise<void> {
@@ -166,12 +185,22 @@ export class GdbClient {
       message += `,${hex(size)}`;
     }
     await this.request(message);
+    if (type === BreakpointCode.SOFTWARE) {
+      this.codeBreakpoints.delete(address);
+    }
   }
 
   // Navigation:
 
   public async pause(threadId: number): Promise<void> {
-    await this.request("vCont;t:" + threadId, resp.STOP);
+    this.pausing = true;
+    try {
+      await this.request("vCont;t:" + threadId, resp.STOP);
+    } finally {
+      this.pausing = false;
+      // A step can be waiting for the end of a subroutine
+      this.endStep();
+    }
   }
 
   public async continueExecution(threadId: number): Promise<void> {
@@ -179,7 +208,7 @@ export class GdbClient {
   }
 
   public async stepIn(threadId: number): Promise<void> {
-    await this.request("vCont;s:" + threadId, resp.STOP);
+    await this.resumeUntilStop("vCont;s:" + threadId);
   }
 
   public async stepToRange(
@@ -187,14 +216,75 @@ export class GdbClient {
     startAddress: number,
     endAddress: number
   ): Promise<void> {
-    await this.request(
-      "vCont;r" + hex(startAddress) + "," + hex(endAddress) + ":" + threadId,
-      resp.STOP
+    await this.resumeUntilStop(
+      "vCont;r" + hex(startAddress) + "," + hex(endAddress) + ":" + threadId
     );
   }
 
+  /**
+   * Step over the instruction at pc
+   *
+   * The emulators stop up to 10 bytes after a call, so in a subroutine located there: a breakpoint
+   * is used instead for the calls.
+   */
   public async stepOver(threadId: number, pc: number): Promise<void> {
-    await this.stepToRange(threadId, pc, pc);
+    const size =
+      threadId === Threads.CPU
+        ? callSize(parseInt(await this.readMemory(pc, 2), 16))
+        : undefined;
+    if (!size) {
+      return this.stepToRange(threadId, pc, pc);
+    }
+    const next = pc + size;
+    const stackPointer = await this.readA7();
+    if (!this.codeBreakpoints.has(next)) {
+      await this.request("Z0," + hex(next));
+    }
+    try {
+      let returned;
+      do {
+        await this.resumeUntilStop("vCont;c:" + threadId);
+        // Go on when it is the return of a recursive call
+        returned =
+          (await this.readCurrentRegister(REGISTER_PC_INDEX)) !== next ||
+          (await this.readA7()) >= stackPointer;
+      } while (!returned);
+    } finally {
+      // The user can have set one there in the meantime
+      if (!this.codeBreakpoints.has(next)) {
+        await this.request("z0," + hex(next));
+      }
+    }
+  }
+
+  private readA7(): Promise<number> {
+    return this.readCurrentRegister(REGISTER_A0_INDEX + 7);
+  }
+
+  private readCurrentRegister(index: number): Promise<number> {
+    return this.withFrame(undefined, () => this.getRegister(index));
+  }
+
+  /**
+   * Run until the program stops
+   *
+   * The end of a subroutine can take any time, or never come: the other requests, such as the one
+   * of the pause, are not blocked.
+   */
+  private async resumeUntilStop(command: string): Promise<void> {
+    const stopped = new Promise<void>((resolve) => {
+      this.stepWaiter = resolve;
+    });
+    this.stepContinues = command.startsWith("vCont;c");
+    this.stepException = false;
+    await this.requestNoRes(command);
+    await stopped;
+  }
+
+  private endStep(): void {
+    const waiter = this.stepWaiter;
+    this.stepWaiter = undefined;
+    waiter?.();
   }
 
   /**
@@ -211,8 +301,11 @@ export class GdbClient {
     return [framePc + 1, framePc + 2, framePc + 4];
   }
 
+  /**
+   * Was the last step interrupted by an exception?
+   */
   public isStoppedByException(): boolean {
-    return this.haltStatus?.exception !== undefined;
+    return this.stepException || this.haltStatus?.exception !== undefined;
   }
 
   /**
@@ -394,9 +487,24 @@ export class GdbClient {
     });
   }
 
+  /**
+   * Send a command that resumes the program: its only reply is the next stop
+   *
+   * The emulators only handle the first packet of each read: a request sent just after this command
+   * could be lost. The next one waits until the program stops, or for a delay if it goes on.
+   */
   private async requestNoRes(text: string): Promise<void> {
     return this.requestMutex.runExclusive(async () => {
+      const read = new Promise<void>((resolve) => {
+        const timeout = setTimeout(resolve, NO_REPLY_DELAY);
+        this.commandRead = () => {
+          clearTimeout(timeout);
+          resolve();
+        };
+      });
       this.send(text);
+      await read;
+      this.commandRead = undefined;
     });
   }
 
@@ -420,13 +528,32 @@ export class GdbClient {
   }
 
   protected handleMessage(message: string): void {
-    if (this.responseCallback) {
+    // The end of a step can arrive before the response of another request
+    const isStop = /^[ST][\da-f]{2}/i.test(message);
+    if (isStop) {
+      this.commandRead?.();
+    }
+    if (
+      this.responseCallback &&
+      !(isStop && this.stepWaiter && !this.pausing)
+    ) {
       this.responseCallback(message);
     } else {
       switch (message[0]) {
         case "S":
         case "T":
           logger.log(`[GDB] STOP: ${message}`);
+          if (this.stepWaiter) {
+            // The end of a step in or in a range is also S05
+            this.stepException =
+              !/^.05/.test(message) ||
+              (this.stepContinues && message === "S05");
+            if (this.stepException) {
+              this.haltStatus = this.parseHaltStatus(message);
+            }
+            this.endStep();
+            break;
+          }
           this.haltStatus = this.parseHaltStatus(message);
           this.sendEvent("stop", this.haltStatus);
           break;

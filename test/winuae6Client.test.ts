@@ -1,7 +1,8 @@
 import { createServer, Server, Socket, AddressInfo } from "net";
 import { getMountDir } from "../src/debugSession";
 import { HaltEvent } from "../src/gdbClient";
-import { callSize, WinUae6Client } from "../src/winuae6Client";
+import { callSize } from "../src/utils/m68k";
+import { WinUae6Client } from "../src/winuae6Client";
 
 const toHex = (text: string) => Buffer.from(text).toString("hex");
 const ENTRY = "T05winuae-entry:00001000;11:00002000;";
